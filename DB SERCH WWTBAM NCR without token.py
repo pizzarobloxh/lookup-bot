@@ -37,7 +37,7 @@ DISCORD_TOKEN = ("token here please")
 CACHE_DIR     = Path.home() / ".cache" / "concord_lookup"
 CACHE_TTL_SEC = 600
 PNG_SCALE     = 2
-APP_VERSION   = "10.0 made by pizza :) heyy x "
+APP_VERSION   = "10.0 made by pizza :)"
 CLOSE_MATCH_CUTOFF = 0.7
 
 # ============================================================
