@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """
-Database Lookup — Discord bot (v9.9)
-- Added NCR Blacklists + NCR Punishments
-- Fixed CSP DMV / Callsign Roster subject column
-- Added FIVEO/CGSN punishment + employment logs
-- Google Date(y,m,d) parsing
-- Whitespace / CR / LF cleanup on every cell and subject
+Database Lookup — Discord bot (v10.0)
+- Optimized: LRU-cached norm/date/username checks
+- Optimized: per-record header map -> O(1) exact field lookup
+- Optimized: precomputed subject norm + active-BL cache
+- Optimized: shared aiohttp session across refreshes
+- Optimized: O(words) line wrapping (was O(words x lines))
+- Fixed: get_close_matches casing, _validate_col sanity, issuer name handling
+- Threaded CPU work off the event loop
+- Elapsed ms shown on every command output
 """
 
 from __future__ import annotations
@@ -13,6 +16,7 @@ import os, re, io, json, time, asyncio, hashlib, logging
 from pathlib import Path
 from datetime import datetime, timezone
 from collections import defaultdict
+from functools import lru_cache
 from difflib import get_close_matches
 
 import aiohttp
@@ -33,56 +37,54 @@ DISCORD_TOKEN = ("token here please")
 CACHE_DIR     = Path.home() / ".cache" / "concord_lookup"
 CACHE_TTL_SEC = 600
 PNG_SCALE     = 2
-APP_VERSION   = "9.9 made by pizza :) heyy x "
+APP_VERSION   = "10.0 made by pizza :) heyy x "
 CLOSE_MATCH_CUTOFF = 0.7
 
 # ============================================================
 # SOURCES
 # ============================================================
 SOURCES = [
-    # --- CAR ---
     {"name": "CAR — Punishment History",        "id": "1Cl5ClG77tW49_Ke761z9hI_vbcd1FJ997ejsyrM7XmQ", "gid": "911622686", "cat": "Punishments"},
     {"name": "CAR — Employment Log",            "id": "1Cl5ClG77tW49_Ke761z9hI_vbcd1FJ997ejsyrM7XmQ", "gid": "525585398", "cat": "Employment"},
 
-    # --- Dept of State ---
     {"name": "Dept of State — Trespass List",   "id": "1AqVqsugyfwmSPo5X5jleo9PQqneJIws0tbj5QqXK6Ps", "gid": "738109874", "cat": "Trespass"},
     {"name": "Dept of State — BAR Attorneys",   "id": "1AqVqsugyfwmSPo5X5jleo9PQqneJIws0tbj5QqXK6Ps", "gid": "657949308", "cat": "Attorneys"},
     {"name": "Judicial Services — Warrants",    "id": "1AqVqsugyfwmSPo5X5jleo9PQqneJIws0tbj5QqXK6Ps", "gid": "840132597", "cat": "Warrants"},
 
-    # --- Agency Registry ---
     {"name": "Agency Registry — User Blacklist","id": "16x3Ux484dUBYuNlG5rV059NLkJPZoXKvWe2Qt23d3nU", "gid": "246218428", "cat": "Blacklist"},
     {"name": "Agency Registry — Cert Chart",    "id": "16x3Ux484dUBYuNlG5rV059NLkJPZoXKvWe2Qt23d3nU", "gid": "0",         "cat": "Certifications"},
     {"name": "Agency Registry — Cert Actions",  "id": "16x3Ux484dUBYuNlG5rV059NLkJPZoXKvWe2Qt23d3nU", "gid": "1329957974","cat": "CertActions"},
     {"name": "Agency Registry — Employment Log","id": "16x3Ux484dUBYuNlG5rV059NLkJPZoXKvWe2Qt23d3nU", "gid": "291083282", "cat": "Employment"},
 
-    # --- TES ---
     {"name": "TES — Employee List",             "id": "1fygzPzMZckwboxTkKgyCW-C4v6HhDZ-yimk1xHsMO4w", "gid": "667178005", "cat": "Employment"},
     {"name": "TES — Punishment Log",            "id": "1fygzPzMZckwboxTkKgyCW-C4v6HhDZ-yimk1xHsMO4w", "gid": "679916708", "cat": "Punishments"},
     {"name": "TES — Blacklist Log",             "id": "1fygzPzMZckwboxTkKgyCW-C4v6HhDZ-yimk1xHsMO4w", "gid": "1199486306","cat": "Blacklist"},
     {"name": "TES — Award Log",                 "id": "1fygzPzMZckwboxTkKgyCW-C4v6HhDZ-yimk1xHsMO4w", "gid": "1543576859","cat": "Awards"},
 
-    # --- CANG ---
     {"name": "CANG — Trespass Logs",            "id": "16-BJfO8tfkMeAQLJuMy5Q0tVA5Q7J04LSo9iv_B25N4", "gid": "1540748361","cat": "Trespass"},
     {"name": "CANG — Employee Roster",          "id": "16-BJfO8tfkMeAQLJuMy5Q0tVA5Q7J04LSo9iv_B25N4", "gid": "1812917107","cat": "Employment"},
 
-    # --- Concord Police Callsign Roster (subject override) ---
     {"name": "Concord Police — Callsign Roster","id": "1XkMkAjkqXBBb1dUHAqqXg9wm8L8iadwf1POhtwJke-Y", "gid": "0",         "cat": "Employment", "subj_override": 1},
 
-    # --- FIVEO / CGSN ---
     {"name": "FIVEO/CGSN — Punishment Log",     "id": "1Ra46yCwDbH93Lypd4x1QXlKTZS6BPyel793aXOJVB44", "gid": "276311503", "cat": "Punishments"},
     {"name": "FIVEO/CGSN — Employment Log",     "id": "1Ra46yCwDbH93Lypd4x1QXlKTZS6BPyel793aXOJVB44", "gid": "239792544", "cat": "Employment"},
 
-    # --- NCR ---
     {"name": "NCR — Blacklists",                "id": "1-DHCrrQ7iOYc_G8YXpDDztJzBF8AKvRR6IArR0Gxj_Y", "gid": "886401841", "cat": "Blacklist",   "subj_override": 1},
     {"name": "NCR — Punishments",               "id": "1-DHCrrQ7iOYc_G8YXpDDztJzBF8AKvRR6IArR0Gxj_Y", "gid": "1643677907","cat": "Punishments", "subj_override": 1},
 ]
 
 CERT_COLUMNS = ["POST", "Instructor", "Heli Pilot", "Scene Cmd", "Plane Pilot"]
 
+@lru_cache(maxsize=20000)
 def _norm(s: str) -> str:
     return re.sub(r"[\s_\-]+", "", s.strip().lower())
 
 CERT_NORM = {_norm(c): c for c in CERT_COLUMNS}
+
+def _fmt_ms(ms: float) -> str:
+    if ms < 1000:
+        return f"{ms:.0f} ms"
+    return f"{ms/1000:.2f} s"
 
 # ============================================================
 # VISUAL LAYER
@@ -117,8 +119,7 @@ _PNG_STATUS_DOT = {
 }
 
 def _status_ascii(status: str) -> str:
-    g = _status_glyph(status)
-    return _PNG_STATUS_DOT.get(g, "")
+    return _PNG_STATUS_DOT.get(_status_glyph(status), "")
 
 _NONBMP = re.compile(r"[\U00010000-\U0010FFFF]")
 def _strip_nonbmp(s: str) -> str:
@@ -139,7 +140,20 @@ GENERIC_ISSUERS = {
     "administration", "car administration",
     "ia",
     "head of state",
+    # widened
+    "chief", "chief of police", "deputy chief",
+    "captain", "lieutenant", "sergeant", "commander",
+    "officer", "deputy", "assistant", "assistant director",
+    "deputy director", "manager", "supervisor", "lead", "head",
+    "head of department", "department head",
+    "president", "vice president",
+    "sheriff", "marshal", "judge", "justice", "magistrate",
 }
+
+_PERSON_NAME_RE = re.compile(r"^[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*$")
+
+def _looks_like_person_name(v: str) -> bool:
+    return bool(_PERSON_NAME_RE.match(v))
 
 def _source_agency(rec: dict) -> str:
     src = (rec.get("source") or "").strip()
@@ -149,8 +163,9 @@ def _source_agency(rec: dict) -> str:
     return src
 
 def _contains_agency(low: str) -> bool:
+    words = low.split()
     for a in AGENCY_HINTS:
-        if a in low.split() or f"{a} " in low or low.startswith(a + " ") or low == a:
+        if a in words or f"{a} " in low or low.startswith(a + " ") or low == a:
             return True
     return False
 
@@ -165,6 +180,9 @@ def _attribute_issuer(issuer: str, rec: dict) -> str:
     if agency.lower() in low or _contains_agency(low):
         return issuer
     if low in GENERIC_ISSUERS:
+        return f"{agency} {issuer}"
+    # FIX: properly-looking human names should be attributed, not treated as usernames
+    if _looks_like_person_name(issuer):
         return f"{agency} {issuer}"
     if looks_like_username(issuer):
         return issuer
@@ -184,17 +202,16 @@ DATE_ANY_RE = re.compile(
 )
 DATE_GVIZ_RE = re.compile(r"Date\((\d{4}),\s*(\d{1,2}),\s*(\d{1,2})")
 
+@lru_cache(maxsize=20000)
 def parse_date(s: str):
     if not s:
         return None
-    # Google Date(y,m,d) — month is 0-indexed
     m = DATE_GVIZ_RE.search(s)
     if m:
         try:
             return _bound(datetime(int(m.group(1)), int(m.group(2)) + 1, int(m.group(3))))
         except Exception:
             pass
-
     m = DATE_ANY_RE.search(s)
     if not m:
         return None
@@ -241,35 +258,45 @@ def is_expired(rec: dict) -> bool:
     return result
 
 # ============================================================
-# FIELD LOOKUP
+# FIELD LOOKUP (fast path via pre-built hmap)
 # ============================================================
 def field(rec: dict, *names: str, exclude=None) -> str:
-    exclude_set = set(exclude or ())
     subj_col = rec.get("subj_col")
+    subj_norm = rec.get("_subj_norm")
+    row = rec["row"]
+    hmap = rec.get("_hmap")
+
+    exclude_set = set(exclude) if exclude else None
     if subj_col is not None:
-        exclude_set.add(subj_col)
-    subj_norm = _norm(rec.get("subject") or "")
+        if exclude_set is None:
+            exclude_set = {subj_col}
+        else:
+            exclude_set.add(subj_col)
 
     def val(i):
-        return rec["row"][i] if i < len(rec["row"]) else ""
+        return row[i] if i < len(row) else ""
 
-    for n in names:
-        n_low = n.lower().strip()
-        for i, h in enumerate(rec["headers"]):
-            if i in exclude_set:
+    # fast exact path
+    if hmap is not None:
+        for n in names:
+            i = hmap.get(n.lower().strip())
+            if i is None:
                 continue
-            if str(h).strip().lower() == n_low:
-                v = val(i)
-                if not v:
-                    continue
-                if _norm(v) == subj_norm:
-                    continue
-                return v
+            if exclude_set and i in exclude_set:
+                continue
+            v = val(i)
+            if not v:
+                continue
+            if _norm(v) == subj_norm:
+                continue
+            return v
 
+    # substring fallback
+    headers = rec["headers"]
     for n in names:
         n_low = n.lower()
-        for i, h in enumerate(rec["headers"]):
-            if i in exclude_set:
+        for i, h in enumerate(headers):
+            if exclude_set and i in exclude_set:
                 continue
             if n_low in str(h).lower():
                 v = val(i)
@@ -285,11 +312,17 @@ def sheet_link(rec: dict, label: str = "source") -> str:
             f"{rec['sheet_id']}/edit#gid={rec['gid']})")
 
 # ============================================================
-# USERNAME DETECTION
+# USERNAME DETECTION (cached)
 # ============================================================
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{3,32}$")
 DATE_RE     = re.compile(r"^\d{1,4}[/\-.]\d{1,2}[/\-.]\d{1,4}")
+_NOT_USERNAME_TERMS = frozenset(
+    ("username", "date", "status", "agency", "type", "duration", "property",
+     "reason", "notes", "note", "administrator", "rank", "title", "certification",
+     "punishment", "award", "issued by", "verdict", "current status")
+)
 
+@lru_cache(maxsize=20000)
 def looks_like_username(v: str) -> bool:
     if not v or not (3 <= len(v) <= 32):
         return False
@@ -301,15 +334,12 @@ def looks_like_username(v: str) -> bool:
         return False
     if not re.search(r"[A-Za-z]", v):
         return False
-    if re.fullmatch(r"(username|date|status|agency|type|duration|property|"
-                    r"reason|notes?|administrator|rank|title|certification|"
-                    r"punishment|award|issued by|verdict|current status)",
-                    v, re.I):
+    if v.lower() in _NOT_USERNAME_TERMS:
         return False
     return True
 
 # ============================================================
-# BLACKLIST ACTIVE DETECTION
+# BLACKLIST ACTIVE DETECTION (cached)
 # ============================================================
 RESOLVED_BL_STATUS = (
     "removed", "lifted", "repealed", "overturned", "expired",
@@ -318,13 +348,19 @@ RESOLVED_BL_STATUS = (
 RESOLVED_BL_APPEAL = ("granted", "successful", "reversed", "overturned")
 
 def _is_active_blacklist(r: dict) -> bool:
+    cached = r.get("_active_bl_cache")
+    if cached is not None:
+        return cached
+
     status = (field(r, "Status") or "").strip().lower()
     appeal = (field(r, "Appeal Status") or "").strip().lower()
     for kw in RESOLVED_BL_STATUS:
         if kw in status:
+            r["_active_bl_cache"] = False
             return False
     for kw in RESOLVED_BL_APPEAL:
         if kw in appeal:
+            r["_active_bl_cache"] = False
             return False
     now = NOW_NAIVE()
     subj_col = r.get("subj_col")
@@ -337,7 +373,9 @@ def _is_active_blacklist(r: dict) -> bool:
             v = r["row"][i] if i < len(r["row"]) else ""
             dt = parse_date(v) if v else None
             if dt and dt < now:
+                r["_active_bl_cache"] = False
                 return False
+    r["_active_bl_cache"] = True
     return True
 
 # ============================================================
@@ -424,7 +462,10 @@ def _dedupe_headers(headers: list) -> list:
     return out
 
 def _is_garbage_row(row, cap=500) -> bool:
-    return any(len(c) > cap for c in row if isinstance(c, str))
+    for c in row:
+        if isinstance(c, str) and len(c) > cap:
+            return True
+    return False
 
 def _is_header_like(row) -> bool:
     ne = [c for c in row if c and c.strip()]
@@ -440,7 +481,6 @@ def extract(data):
     raw  = tbl.get("rows") or []
     labels = [(c.get("label") or "").strip() for c in cols]
 
-    # --- Row conversion with whitespace normalization ---
     rows = []
     for r in raw:
         cells = []
@@ -452,13 +492,14 @@ def extract(data):
             if v is None:
                 cells.append("")
                 continue
-            # Normalize: strip \r, \n, tabs, collapse whitespace, trim
-            s = str(v).replace("\r", " ").replace("\n", " ")
-            s = re.sub(r"\s+", " ", s).strip()
-            cells.append(s)
+            # Fast whitespace normalization
+            cells.append(" ".join(str(v).split()))
         rows.append(cells)
 
-    width = max([len(labels)] + [len(r) for r in rows] + [0])
+    width = len(labels)
+    for r in rows:
+        if len(r) > width:
+            width = len(r)
     labels += [""] * (width - len(labels))
     rows = [r + [""] * (width - len(r)) for r in rows]
 
@@ -497,13 +538,16 @@ COLMAP = _load_colmap()
 def _validate_col(headers, rows, idx):
     if idx is None or idx >= len(headers):
         return False
-    if not re.search(r"username", str(headers[idx]), re.I):
-        sample = [r[idx] for r in rows[:30] if idx < len(r) and r[idx]]
-        if not sample:
-            return False
-        hits = sum(1 for v in sample if looks_like_username(v))
-        return hits >= max(2, len(sample) // 3)
-    return True
+    header_match = bool(re.search(r"username", str(headers[idx]), re.I))
+    sample = [r[idx] for r in rows[:30] if idx < len(r) and r[idx]]
+    if not sample:
+        # No data to sanity-check -> trust the header
+        return header_match
+    hits = sum(1 for v in sample if looks_like_username(v))
+    if header_match:
+        # FIX: even when header says username, sanity check the values
+        return hits >= max(1, len(sample) // 4)
+    return hits >= max(2, len(sample) // 3)
 
 def detect_subject_col(headers, rows, cache_key=None, override=None):
     if override is not None:
@@ -541,19 +585,21 @@ class Database:
         self.loaded_at = loaded_at if loaded_at is not None else time.time()
         idx = defaultdict(list)
         for r in self.records:
-            if r["subject"]:
-                idx[_norm(r["subject"])].append(r)
+            subj_norm = r.get("_subj_norm") or _norm(r["subject"])
+            if subj_norm:
+                idx[subj_norm].append(r)
         self.by_subj = {k: tuple(v) for k, v in idx.items()}
         self.subjects = tuple(sorted({r["subject"] for r in self.records if r["subject"]}))
+        # Pre-built fast structures
+        self.subjects_lower = tuple(s.lower() for s in self.subjects)
+        self._lower_to_orig = {s.lower(): s for s in self.subjects}
 
     def get(self, username: str):
         return self.by_subj.get(_norm(username), ())
 
-async def build_database():
-    async with aiohttp.ClientSession(
-            headers={"User-Agent": f"DatabaseLookup/{APP_VERSION}"}) as session:
-        tasks = [fetch_gviz(session, s["id"], s["gid"]) for s in SOURCES]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+async def build_database(session: aiohttp.ClientSession):
+    tasks = [fetch_gviz(session, s["id"], s["gid"]) for s in SOURCES]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
 
     records = []
     status = {}
@@ -567,6 +613,11 @@ async def build_database():
             cache_key = f"{src['id']}:{src['gid']}"
             override = src.get("subj_override")
             subj = detect_subject_col(headers, rows, cache_key, override)
+            hmap = {}
+            for i, h in enumerate(headers):
+                k = str(h).strip().lower()
+                if k not in hmap:
+                    hmap[k] = i
             count = 0
             unattributed = 0
             for row in rows:
@@ -574,7 +625,6 @@ async def build_database():
                     continue
                 raw_subj = (row[subj]
                             if (subj is not None and subj < len(row)) else "")
-                # Aggressive cleanup for stray CR/LF/tabs/zero-width chars
                 subject = re.sub(r"[\r\n\t\u200b\u200c\u200d]+", "",
                                  str(raw_subj)).strip()
                 if not subject:
@@ -585,6 +635,8 @@ async def build_database():
                     "sheet_id": src["id"], "gid": src["gid"],
                     "headers": headers, "row": row,
                     "subject": subject, "subj_col": subj,
+                    "_hmap": hmap,
+                    "_subj_norm": _norm(subject),
                 })
                 count += 1
             msg = f"ok ({count} rows"
@@ -900,14 +952,20 @@ def _latest_date(records):
     return best.strftime("%Y-%m-%d") if best else None
 
 def _all_activity_rows(ov):
-    return (ov["punishments"] + ov["cert_punishments"] + ov["blacklists"]
+    cached = ov.get("_all_rows")
+    if cached is not None:
+        return cached
+    rows = (ov["punishments"] + ov["cert_punishments"] + ov["blacklists"]
             + ov["warrants"] + ov["trespass"] + ov["current_roles"]
             + ov["awards"])
+    ov["_all_rows"] = rows
+    return rows
 
 # ============================================================
 # OVERVIEW EMBED
 # ============================================================
-def overview_embed(ov, *, failed_sources: int = 0, total_sources: int = 0) -> discord.Embed:
+def overview_embed(ov, *, failed_sources: int = 0, total_sources: int = 0,
+                   started_at: float | None = None) -> discord.Embed:
     has_bl = bool(ov["active_blacklists"])
 
     e = discord.Embed(
@@ -1088,19 +1146,24 @@ def overview_embed(ov, *, failed_sources: int = 0, total_sources: int = 0) -> di
     if total_sources and failed_sources:
         footer_bits.append(f"⚠ {failed_sources}/{total_sources} sources failed")
     footer_bits.append(f"v{APP_VERSION}")
+    if started_at is not None:
+        footer_bits.append(f"⏱ {_fmt_ms((time.perf_counter() - started_at) * 1000)}")
     e.set_footer(text="Database Lookup  ·  " + "  ·  ".join(footer_bits))
     return e
 
 # ============================================================
 # SECTION EMBEDS
 # ============================================================
-def section_embed(name, fields, ov, label=None) -> discord.Embed:
+def section_embed(name, fields, ov, label=None,
+                  started_at: float | None = None) -> discord.Embed:
     icon  = TITLE_ICONS.get(name, "📄")
     title = f"{icon}  {_esc(ov['username'])} — {label or name}"
     e = discord.Embed(title=title, color=EMBED_COLOR.get(name, 0x6f99be),
                       timestamp=NOW_AWARE())
     for f in fields:
         e.add_field(name=f["name"], value=fit(f["value"]), inline=False)
+    if started_at is not None:
+        e.set_footer(text=f"⏱ {_fmt_ms((time.perf_counter() - started_at) * 1000)}")
     return e
 
 def build_sections(ov):
@@ -1135,10 +1198,12 @@ def build_sections(ov):
             secs.append((title, [{"name": title, "value": "\n".join(lines)}]))
     return secs
 
-def paginate(ov, *, failed_sources: int = 0, total_sources: int = 0):
+def paginate(ov, *, failed_sources: int = 0, total_sources: int = 0,
+             started_at: float | None = None):
     pages = [("Overview",
               overview_embed(ov, failed_sources=failed_sources,
-                             total_sources=total_sources))]
+                             total_sources=total_sources,
+                             started_at=started_at))]
     for name, fields in build_sections(ov):
         chunk, size = [], 0
         chunks = []
@@ -1152,7 +1217,8 @@ def paginate(ov, *, failed_sources: int = 0, total_sources: int = 0):
         total = len(chunks)
         for i, ch in enumerate(chunks, 1):
             label = name if total == 1 else f"{name} ({i}/{total})"
-            pages.append((label, section_embed(name, ch, ov, label=label)))
+            pages.append((label, section_embed(name, ch, ov, label=label,
+                                               started_at=started_at)))
     return pages
 
 # ============================================================
@@ -1214,23 +1280,27 @@ def _font(size: int, bold: bool = False):
     return f
 
 def _wrap_hanging(draw, text, font, max_w, indent=0):
+    """O(words) wrapper - measures each word once instead of every probe."""
     text = _strip_nonbmp(text)
     avail = max_w - indent
     if avail <= 10:
         avail = max_w
     words = text.split()
-    lines, cur = [], ""
-    for w in words:
-        probe = (cur + " " + w).strip()
-        if draw.textlength(probe, font=font) <= avail:
-            cur = probe
+    if not words:
+        return [""]
+    space_w = draw.textlength(" ", font=font)
+    widths = [draw.textlength(w, font=font) for w in words]
+    lines, cur, cur_w = [], [], 0.0
+    for w, ww in zip(words, widths):
+        add = ww + (space_w if cur else 0.0)
+        if cur and cur_w + add > avail:
+            lines.append(" ".join(cur))
+            cur, cur_w = [w], ww
         else:
-            if cur:
-                lines.append(cur); cur = w
-            else:
-                lines.append(w); cur = ""
+            cur.append(w)
+            cur_w += add
     if cur:
-        lines.append(cur)
+        lines.append(" ".join(cur))
     return lines or [""]
 
 # --- PNG row formatters ---
@@ -1398,7 +1468,7 @@ def _build_plan(ov):
 
     return plan
 
-def build_png(ov) -> io.BytesIO:
+def build_png(ov, started_at: float | None = None) -> io.BytesIO:
     S = PNG_SCALE
     W, PAD = 1400, 60
     PAD_S = PAD * S
@@ -1421,6 +1491,10 @@ def build_png(ov) -> io.BytesIO:
 
     tmp = Image.new("RGB", (10, 10))
     d = ImageDraw.Draw(tmp)
+    # pre-measure common line heights once
+    lh_body = d.textbbox((0, 0), "Ag", font=f_body)[3] + 6 * S
+    lh_rec  = d.textbbox((0, 0), "Ag", font=f_rec)[3] + 8 * S
+
     heights, wrapped_cache = [], []
     for item in plan:
         kind = item[0]
@@ -1435,7 +1509,7 @@ def build_png(ov) -> io.BytesIO:
             wrapped_lines = [_wrap_hanging(d, ln, f_body, CONTENT_W - 40 * S)
                              for ln in lines]
             for wl in wrapped_lines:
-                h += len(wl) * (d.textbbox((0, 0), "Ag", font=f_body)[3] + 6 * S)
+                h += len(wl) * lh_body
             h += 16 * S
             wrapped_cache.append(wrapped_lines)
         elif kind == "stats":
@@ -1461,8 +1535,7 @@ def build_png(ov) -> io.BytesIO:
             indent = 22 * S if kind == "rec" else 0
             wrapped = _wrap_hanging(d, text, f_rec, CONTENT_W, indent=indent)
             wrapped_cache.append(wrapped)
-            lh = d.textbbox((0, 0), "Ag", font=f_rec)[3] + 8 * S
-            h = len(wrapped) * lh
+            h = len(wrapped) * lh_rec
         else:
             h = 0; wrapped_cache.append(None)
         heights.append(h)
@@ -1497,7 +1570,7 @@ def build_png(ov) -> io.BytesIO:
             for wl in wrapped or []:
                 for ln in wl:
                     draw.text((x0 + 28 * S, ty), ln, font=f_body, fill=TEXT)
-                    ty += d.textbbox((0, 0), "Ag", font=f_body)[3] + 6 * S
+                    ty += lh_body
 
         elif kind == "stats":
             _, cards = item
@@ -1563,17 +1636,21 @@ def build_png(ov) -> io.BytesIO:
             _, text, style = item
             body_col = MUTED if style == "muted" else TEXT
             indent = 22 * S if kind == "rec" else 0
-            lh = d.textbbox((0, 0), "Ag", font=f_rec)[3] + 8 * S
             for i, ln in enumerate(wrapped):
                 if i == 0 and kind == "rec":
                     draw.text((PAD_S, y), "•", font=f_rec, fill=body_col)
                 draw.text((PAD_S + indent, y), ln, font=f_rec, fill=body_col)
-                y += lh
+                y += lh_rec
             continue
 
         y += h
 
-    foot = f"Database Lookup v{APP_VERSION}  ·  public GViz endpoints  ·  {NOW_NAIVE():%Y-%m-%d %H:%M} UTC"
+    # Footer with elapsed ms
+    elapsed_txt = ""
+    if started_at is not None:
+        elapsed_txt = f"  ·  ⏱ {_fmt_ms((time.perf_counter() - started_at) * 1000)}"
+    foot = (f"Database Lookup v{APP_VERSION}  ·  public GViz endpoints"
+            f"{elapsed_txt}  ·  {NOW_NAIVE():%Y-%m-%d %H:%M} UTC")
     draw.text((PAD_S, total_h - PAD_S - 8 * S), _strip_nonbmp(foot),
               font=f_foot, fill=MUTED)
 
@@ -1588,7 +1665,7 @@ def build_png(ov) -> io.BytesIO:
 # ============================================================
 # PLAIN TEXT
 # ============================================================
-def build_plain(ov) -> str:
+def build_plain(ov, started_at: float | None = None) -> str:
     W = 60
     def rule(ch="-"): return ch * W
 
@@ -1732,11 +1809,14 @@ def build_plain(ov) -> str:
 
     L.append("")
     L.append(rule("="))
-    L.append(f"  Generated {NOW_NAIVE():%Y-%m-%d %H:%M} UTC  ·  v{APP_VERSION}")
+    elapsed_txt = ""
+    if started_at is not None:
+        elapsed_txt = f"  ·  ⏱ {_fmt_ms((time.perf_counter() - started_at) * 1000)}"
+    L.append(f"  Generated {NOW_NAIVE():%Y-%m-%d %H:%M} UTC  ·  v{APP_VERSION}{elapsed_txt}")
     return "\n".join(L)
 
-async def send_plain(interaction: discord.Interaction, ov):
-    body = build_plain(ov)
+async def send_plain(interaction: discord.Interaction, ov, started_at=None):
+    body = await asyncio.to_thread(build_plain, ov, started_at)
     CH = 1900 - 8
     chunks, cur = [], ""
     for ln in body.split("\n"):
@@ -1815,12 +1895,25 @@ class LookupBot(discord.Client):
         self.db: Database | None = None
         self.last_status: dict[str, str] = {}
         self._reload_lock = asyncio.Lock()
+        self.session: aiohttp.ClientSession | None = None
 
     async def setup_hook(self):
-        self.db, self.last_status = await build_database()
+        self.session = aiohttp.ClientSession(
+            headers={"User-Agent": f"DatabaseLookup/{APP_VERSION}"}
+        )
+        self.db, self.last_status = await build_database(self.session)
         synced = await self.tree.sync()
         log.info("commands synced globally: %s",
                  ", ".join(f"/{c.name}" for c in synced))
+
+    async def close(self):
+        if self.session is not None:
+            try:
+                await self.session.close()
+            except Exception:
+                pass
+            self.session = None
+        await super().close()
 
     async def reload_db(self, *, clear_disk_cache: bool = False):
         async with self._reload_lock:
@@ -1830,7 +1923,11 @@ class LookupBot(discord.Client):
                         p.unlink()
                     except Exception:
                         pass
-            new_db, status = await build_database()
+            if self.session is None:
+                self.session = aiohttp.ClientSession(
+                    headers={"User-Agent": f"DatabaseLookup/{APP_VERSION}"}
+                )
+            new_db, status = await build_database(self.session)
             self.db = new_db
             self.last_status = status
             return status
@@ -1854,22 +1951,28 @@ def _failed_source_count():
 async def lookup(interaction: discord.Interaction,
                  username: str,
                  output: app_commands.Choice[str] = None):
+    t0 = time.perf_counter()
     await interaction.response.defer(thinking=True)
     db = interaction.client.db
     if db is None:
         await interaction.followup.send("Database is still loading, try again in a moment.")
         return
 
-    ov = build_overview(username, db)
+    ov = await asyncio.to_thread(build_overview, username, db)
     failed = _failed_source_count()
     total_src = len(interaction.client.last_status)
 
     if ov["total_records"] == 0:
-        near = get_close_matches(username.lower(), list(db.subjects),
-                                 n=3, cutoff=CLOSE_MATCH_CUTOFF)
-        if near:
+        # FIX: case-insensitive close matching
+        username_low = username.lower()
+        near_keys = get_close_matches(
+            username_low, db.subjects_lower,
+            n=3, cutoff=CLOSE_MATCH_CUTOFF
+        )
+        if near_keys:
             lines = []
-            for s in near:
+            for k in near_keys:
+                s = db._lower_to_orig[k]
                 rows = db.get(s)
                 src0 = rows[0]["source"] if rows else "?"
                 lines.append(f"• `{s}` — {len(rows)} record(s) — top source: {src0}")
@@ -1878,22 +1981,26 @@ async def lookup(interaction: discord.Interaction,
             body = f"❌ No records for `{_esc(username)}`."
         if failed:
             body += f"\n\n⚠ {failed}/{total_src} sources failed to load — try `/refresh`."
+        body += f"\n\n⏱ {_fmt_ms((time.perf_counter() - t0) * 1000)}"
         await interaction.followup.send(body)
         return
 
     mode = output.value if output else "embed"
 
     if mode == "png":
-        buf = await asyncio.to_thread(build_png, ov)
+        buf = await asyncio.to_thread(build_png, ov, t0)
         fname = f"database_lookup_{re.sub(r'[^A-Za-z0-9_-]', '_', username)}.png"
         await interaction.followup.send(file=discord.File(buf, fname))
     elif mode == "text":
-        await send_plain(interaction, ov)
+        await send_plain(interaction, ov, started_at=t0)
         if failed:
             await interaction.followup.send(
                 f"⚠ {failed}/{total_src} sources failed to load.", ephemeral=True)
     else:
-        pages = paginate(ov, failed_sources=failed, total_sources=total_src)
+        pages = await asyncio.to_thread(
+            paginate, ov, failed_sources=failed,
+            total_sources=total_src, started_at=t0
+        )
         view = LookupView(pages, interaction.user.id) if len(pages) > 1 else None
         await interaction.followup.send(embed=pages[0][1], view=view)
 
@@ -1903,7 +2010,7 @@ async def lookup_username_ac(interaction: discord.Interaction, current: str):
     if db is None:
         return []
     cur = current.lower()
-    matches = [s for s in db.subjects if cur in s.lower()][:25]
+    matches = [s for s, sl in zip(db.subjects, db.subjects_lower) if cur in sl][:25]
     return [app_commands.Choice(name=m, value=m) for m in matches]
 
 @lookup.error
@@ -1924,6 +2031,7 @@ async def lookup_error(interaction: discord.Interaction,
                      description="Reload all sources (also clears disk cache)")
 @app_commands.default_permissions(manage_guild=True)
 async def refresh(interaction: discord.Interaction):
+    t0 = time.perf_counter()
     await interaction.response.defer(thinking=True, ephemeral=True)
     status = await interaction.client.reload_db(clear_disk_cache=True)
 
@@ -1936,6 +2044,8 @@ async def refresh(interaction: discord.Interaction):
         lines.append("**Errors:**")
         for k, v in errs[:8]:
             lines.append(f"• `{k}` → {v}")
+    lines.append("")
+    lines.append(f"⏱ {_fmt_ms((time.perf_counter() - t0) * 1000)}")
     await interaction.followup.send("\n".join(lines), ephemeral=True)
 
 # ---------- /stats ----------
@@ -1943,6 +2053,7 @@ async def refresh(interaction: discord.Interaction):
                      description="Show database stats")
 @app_commands.default_permissions(manage_guild=True)
 async def stats(interaction: discord.Interaction):
+    t0 = time.perf_counter()
     db = interaction.client.db
     if db is None:
         await interaction.response.send_message("DB not loaded yet.", ephemeral=True)
@@ -1960,7 +2071,10 @@ async def stats(interaction: discord.Interaction):
                                    f"**By category**\n{body}"),
                       color=EMBED_COLOR["Overview"],
                       timestamp=NOW_AWARE())
-    e.set_footer(text=f"loaded {int(time.time() - db.loaded_at)}s ago · v{APP_VERSION}")
+    e.set_footer(
+        text=(f"loaded {int(time.time() - db.loaded_at)}s ago · v{APP_VERSION} "
+              f"· ⏱ {_fmt_ms((time.perf_counter() - t0) * 1000)}")
+    )
     await interaction.response.send_message(embed=e, ephemeral=True)
 
 # ============================================================
